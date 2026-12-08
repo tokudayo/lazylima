@@ -172,11 +172,18 @@ func (m *Model) View() string {
 	top = fit(top, max(1, width-ansi.StringWidth(right)-2))
 	top = pad(top, width-ansi.StringWidth(right)) + right
 	rule := rainbow(strings.Repeat("─", width), 0, 1)
+	errText := m.errorText
+	if errText == "" {
+		errText = m.refreshError
+	}
+	if errText == "" && m.onImages() {
+		errText = m.imagesError
+	}
 
 	if m.welcoming() {
 		footer := " " + keys("enter create profile · ? more · q quit")
-		if m.errorText != "" {
-			footer = " " + m.errorBar(width)
+		if errText != "" {
+			footer = " " + m.errorBar(width, errText)
 		}
 		return strings.Join([]string{fit(top, width), rule, m.welcomeView(width, m.height-3), fit(footer, width)}, "\n")
 	}
@@ -212,8 +219,8 @@ func (m *Model) View() string {
 	}
 	if m.searchMode != "" {
 		footer = " " + paint(pink, "⌕ "+m.searchMode+" ") + m.search.View() + "  " + keys("enter apply · esc cancel")
-	} else if m.errorText != "" {
-		footer = " " + m.errorBar(width)
+	} else if errText != "" {
+		footer = " " + m.errorBar(width, errText)
 	}
 	return strings.Join([]string{fit(top, width), rule, body, fit(footer, width)}, "\n")
 }
@@ -221,12 +228,12 @@ func (m *Model) View() string {
 // welcomeView greets a Colima install with no profiles, with a rainbow wave
 // rolling through the call to action.
 // errorBar shows the latest error; failed operations also offer their output.
-func (m *Model) errorBar(width int) string {
+func (m *Model) errorBar(width int, text string) string {
 	hint := "esc dismiss"
-	if m.opFailed {
+	if m.opFailed && m.errorText != "" {
 		hint = "o details · esc dismiss"
 	}
-	return danger.Render("✗ "+fit(clean(m.errorText), width-ansi.StringWidth(hint)-8)) + "  " + keys(hint)
+	return danger.Render("✗ "+fit(clean(text), width-ansi.StringWidth(hint)-8)) + "  " + keys(hint)
 }
 
 func (m *Model) welcomeView(width, height int) string {

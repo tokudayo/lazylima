@@ -39,9 +39,9 @@ type refreshMsg struct {
 // statsMsg arrives separately because sampling usage takes over a second;
 // the container list shouldn't wait for it.
 type statsMsg struct {
-	profile string
-	stats   []engine.Stats
-	err     error
+	epoch uint64
+	stats []engine.Stats
+	err   error
 }
 type tickMsg time.Time
 type logOpened struct {
@@ -90,6 +90,10 @@ type Model struct {
 	refreshID                 uint64
 	refreshBusy               bool
 	cancelRefresh             context.CancelFunc
+	refreshError              string
+	profileCtx                context.Context
+	cancelProfile             context.CancelFunc
+	profileEpoch              uint64
 	logEpoch                  uint64
 	reader                    io.ReadCloser
 	cancelLogs                context.CancelFunc
@@ -132,10 +136,12 @@ type Model struct {
 	images                    []engine.Image
 	imageSel                  int
 	imagesBusy                bool
+	imagesError               string
 	layers                    []engine.Layer
 	layersFor                 string // image ID the layers belong to
+	historyID                 uint64
+	cancelHistory             context.CancelFunc
 	layerTop                  int
-	offline                   bool // the last refresh failed
 	shellName                 string
 	clipboard                 func(string) error // pbcopy; swapped out in tests
 	lastWheel                 time.Time
@@ -149,6 +155,7 @@ func New(b engine.Backend, demo bool) *Model {
 	s.Prompt = ""
 	s.Width = 50
 	m := &Model{backend: b, demo: demo, ctx: ctx, cancel: cancel, collapsed: map[string]bool{}, prefs: preferences{Wrap: true}, search: s, logViewport: viewport.New(60, 15), follow: true, status: "Connecting to Colima…"}
+	m.profileCtx, m.cancelProfile = context.WithCancel(ctx)
 	m.clipboard = m.pbcopy
 	if !demo {
 		if base, err := os.UserConfigDir(); err == nil {
@@ -167,9 +174,7 @@ func New(b engine.Backend, demo bool) *Model {
 }
 func (m *Model) Close() {
 	m.cancel()
-	if m.cancelRefresh != nil {
-		m.cancelRefresh()
-	}
+	m.cancelCurrentRefresh()
 	m.stopLogs()
 	if m.opCancel != nil {
 		m.opCancel()
@@ -297,13 +302,19 @@ func (m *Model) fetchStats() tea.Cmd {
 		return nil
 	}
 	m.statsBusy = true
-	profile := *p
+	ctx, profile, epoch := m.profileCtx, *p, m.profileEpoch
 	return func() tea.Msg {
-		s, err := m.backend.Stats(m.ctx, profile)
-		return statsMsg{profile: profile.Name, stats: s, err: err}
+		s, err := m.backend.Stats(ctx, profile)
+		return statsMsg{epoch: epoch, stats: s, err: err}
 	}
 }
 func (m *Model) refresh() tea.Cmd {
+	return m.refreshProfile(nil)
+}
+
+// A switch can load the known profile immediately. The next poll reconciles
+// its status and picks a fallback if the profile has since been deleted.
+func (m *Model) refreshProfile(known *engine.Profile) tea.Cmd {
 	if m.refreshBusy {
 		return nil
 	}
@@ -315,21 +326,27 @@ func (m *Model) refresh() tea.Cmd {
 	m.cancelRefresh = cancel
 	return func() tea.Msg {
 		defer cancel()
-		ps, err := m.backend.Profiles(ctx)
-		msg := refreshMsg{id: id, profiles: ps, profile: name, err: err}
-		if err != nil {
-			return msg
-		}
-		var p *engine.Profile
-		for i := range ps {
-			if ps[i].Name == name {
-				p = &ps[i]
+		msg := refreshMsg{id: id, profile: name}
+		p := known
+		if p == nil {
+			ps, err := m.backend.Profiles(ctx)
+			if err != nil {
+				msg.err = fmt.Errorf("list Colima profiles: %w", err)
+				return msg
+			}
+			msg.profiles = ps
+			for i := range ps {
+				if ps[i].Name == name {
+					p = &ps[i]
+					break
+				}
+			}
+			if p == nil {
+				p = pickProfile(ps)
 			}
 		}
 		if p == nil {
-			p = pickProfile(ps)
-		}
-		if p == nil {
+			msg.profile = ""
 			return msg
 		}
 		msg.profile = p.Name
@@ -337,6 +354,9 @@ func (m *Model) refresh() tea.Cmd {
 			return msg
 		}
 		msg.containers, msg.err = m.backend.Containers(ctx, *p)
+		if msg.err != nil {
+			msg.err = fmt.Errorf("list containers for %s: %w", p.Name, msg.err)
+		}
 		return msg
 	}
 }
@@ -346,24 +366,37 @@ func (m *Model) switchProfile(name string) tea.Cmd {
 	}
 	m.note(statusInfo, "Switched to "+name)
 	m.profile = name
+	m.query, m.errorText = "", ""
+	m.resetProfileData()
+	m.cancelCurrentRefresh()
+	if p := m.current(); p != nil {
+		profile := *p
+		return m.refreshProfile(&profile)
+	}
+	return m.refresh()
+}
+
+func (m *Model) resetProfileData() {
+	m.cancelProfile()
+	m.profileCtx, m.cancelProfile = context.WithCancel(m.ctx)
+	m.profileEpoch++
+	m.statsBusy, m.imagesBusy = false, false
+	m.statsError, m.imagesError, m.refreshError = "", "", ""
 	m.selected = 0
-	m.images, m.layers, m.layersFor, m.imageSel = nil, nil, "", 0
+	m.images, m.imageSel = nil, 0
+	m.clearHistory()
 	m.containers = nil
 	m.stats = nil
 	m.sampled = time.Time{}
-	m.query = ""
-	m.errorText = ""
-	m.logs = nil
-	m.partial = ""
-	m.logBytes = 0
-	m.logQuery = ""
-	m.stopLogs()
-	m.syncLogView()
+	m.selectLogs(true)
+}
+
+func (m *Model) cancelCurrentRefresh() {
 	if m.cancelRefresh != nil {
 		m.cancelRefresh()
+		m.cancelRefresh = nil
 	}
 	m.refreshBusy = false
-	return m.refresh()
 }
 func (m *Model) stopLogs() {
 	m.logEpoch++
@@ -604,34 +637,33 @@ func (m *Model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.id != m.refreshID {
 			return m, nil
 		}
-		m.refreshBusy = false
+		m.cancelCurrentRefresh()
 		if !m.onImages() {
-			m.settling = false // on the images tab, the image list settles it
+			m.settling = false
 		}
 		old := m.selectedKey()
 		oldProfile := m.profile
+		previous := m.current()
 		if msg.profiles != nil {
 			m.profiles = msg.profiles
 			m.profile = msg.profile
 		}
+		p := m.current()
+		available := p != nil && p.Running() && p.Docker()
 		if oldProfile != m.profile {
-			m.containers = nil
-			m.stats = nil
 			m.query = ""
-			m.selected = 0
-			m.stopLogs()
-			m.logs = nil
-			m.partial = ""
-			m.logBytes = 0
-			m.logQuery = ""
-			m.syncLogView()
+		}
+		if oldProfile != m.profile || previous != nil && previous.Running() && previous.Docker() && !available {
+			m.resetProfileData()
 			old = ""
 		}
 		if msg.err != nil {
-			m.errorText = clean(msg.err.Error())
-			m.note(statusErr, "Can't reach Colima · retrying")
-			m.offline = true
+			m.refreshError = clean(msg.err.Error())
+			m.note(statusErr, "Refresh failed · retrying")
 			return m, nil
+		}
+		if !available {
+			m.settling = false // on a running Docker profile, the image list settles it
 		}
 		m.containers = msg.containers
 		m.restoreSelection(old)
@@ -643,9 +675,9 @@ func (m *Model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
-		if m.offline {
-			m.offline = false
-			m.note(statusOK, "Reconnected to Colima")
+		if m.refreshError != "" {
+			m.refreshError = ""
+			m.note(statusOK, "Refresh recovered")
 		} else if m.statusKind == statusPlain {
 			m.status = "" // connected; the corner is for what the user does
 		}
@@ -660,14 +692,18 @@ func (m *Model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case imagesMsg:
 		return m, m.gotImages(msg)
 	case historyMsg:
-		if msg.id == m.layersFor {
-			m.layers = msg.layers
+		if msg.id == m.historyID {
+			if msg.err != nil {
+				m.clearHistory() // retry on the next image refresh
+			} else {
+				m.layers = msg.layers
+			}
 		}
 	case statsMsg:
-		m.statsBusy = false
-		if msg.profile != m.profile {
+		if msg.epoch != m.profileEpoch {
 			return m, nil
 		}
+		m.statsBusy = false
 		// Keep metrics optional: a metrics error must not hide the container list.
 		m.stats = msg.stats
 		m.sampled = time.Now()
@@ -773,10 +809,7 @@ func (m *Model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err == nil {
 			m.note(statusOK, done)
 		}
-		if m.cancelRefresh != nil {
-			m.cancelRefresh()
-		}
-		m.refreshBusy = false
+		m.cancelCurrentRefresh()
 		return m, tea.Batch(m.refresh(), m.selectLogs(false))
 	case shellReady:
 		m.handoff = false

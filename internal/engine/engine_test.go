@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -301,6 +302,70 @@ func TestSocketIsCachedUntilFailureOrOperation(t *testing.T) {
 		t.Fatalf("socket not looked up again after an operation (%d lookups)", n)
 	}
 }
+
+func TestCanceledOrSlowRequestKeepsCachedSocket(t *testing.T) {
+	for _, failure := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			r := &recorder{responses: func(name string, args []string) (string, error) {
+				if name == "colima" {
+					t.Fatal("looked up a known socket again")
+				}
+				if args[2] == "stats" {
+					return "", fmt.Errorf("docker: %w", failure)
+				}
+				return "", nil
+			}}
+			b := &Exec{Runner: r}
+			p := Profile{Name: "work", Status: "Running", Runtime: "docker"}
+			b.remember(p.Name, "unix:///tmp/work.sock")
+			if _, err := b.Stats(context.Background(), p); !errors.Is(err, failure) {
+				t.Fatalf("stats error = %v, want %v", err, failure)
+			}
+			if _, err := b.Containers(context.Background(), p); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestReadRecoversFromChangedDockerSocket(t *testing.T) {
+	r := &recorder{responses: func(name string, args []string) (string, error) {
+		if name == "colima" {
+			if !reflect.DeepEqual(args, []string{"status", "--json", "--profile", "work"}) {
+				t.Fatalf("wrong profile lookup: %v", args)
+			}
+			return `{"docker_socket":"unix:///tmp/current.sock"}`, nil
+		}
+		if args[1] == "unix:///tmp/previous.sock" {
+			return "", fmt.Errorf("Cannot connect to the Docker daemon at %s", args[1])
+		}
+		return `{"ID":"abc","Names":"redis"}`, nil
+	}}
+	b := &Exec{Runner: r}
+	p := Profile{Name: "work", Status: "Running", Runtime: "docker"}
+	b.remember(p.Name, "unix:///tmp/previous.sock")
+	containers, err := b.Containers(context.Background(), p)
+	if err != nil || len(containers) != 1 || containers[0].Names != "redis" {
+		t.Fatalf("containers = %v, error = %v", containers, err)
+	}
+	if len(r.calls) != 3 || r.calls[2].args[1] != "unix:///tmp/current.sock" {
+		t.Fatalf("commands did not retry once on the new socket: %+v", r.calls)
+	}
+}
+
+func TestDockerMutationIsNotRetriedOnDisconnect(t *testing.T) {
+	r := &recorder{responses: func(name string, args []string) (string, error) {
+		return "", fmt.Errorf("Cannot connect to the Docker daemon")
+	}}
+	b := &Exec{Runner: r}
+	p := Profile{Name: "work", Status: "Running", Runtime: "docker"}
+	b.remember(p.Name, "unix:///tmp/work.sock")
+	err := b.Run(context.Background(), Operation{Kind: "stop-container", Profile: p, Container: Container{ID: "abc"}}, func(string) {})
+	if err == nil || len(r.calls) != 1 || r.calls[0].name != "docker" {
+		t.Fatalf("mutation calls = %+v, error = %v", r.calls, err)
+	}
+}
+
 func TestImageCommands(t *testing.T) {
 	r := &recorder{responses: func(name string, args []string) (string, error) {
 		if name == "colima" {

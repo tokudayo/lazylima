@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -13,13 +14,13 @@ import (
 // selected image's details and layers instead of logs.
 
 type imagesMsg struct {
-	profile string
-	images  []engine.Image
-	err     error
+	epoch  uint64
+	images []engine.Image
+	err    error
 }
 
 type historyMsg struct {
-	id     string
+	id     uint64
 	layers []engine.Layer
 	err    error
 }
@@ -74,6 +75,7 @@ func (m *Model) toggleImages() tea.Cmd {
 	m.query, m.focus, m.layerTop = "", 0, 0
 	if m.onImages() {
 		m.tab = ""
+		m.clearHistory()
 		return m.selectLogs(true)
 	}
 	m.tab = "images"
@@ -88,37 +90,56 @@ func (m *Model) fetchImages() tea.Cmd {
 		return nil
 	}
 	m.imagesBusy = true
-	profile := *p
+	ctx, profile, epoch := m.profileCtx, *p, m.profileEpoch
 	return func() tea.Msg {
-		images, err := m.backend.Images(m.ctx, profile)
-		return imagesMsg{profile: profile.Name, images: images, err: err}
+		images, err := m.backend.Images(ctx, profile)
+		return imagesMsg{epoch: epoch, images: images, err: err}
 	}
+}
+
+func (m *Model) clearHistory() {
+	if m.cancelHistory != nil {
+		m.cancelHistory()
+		m.cancelHistory = nil
+	}
+	m.historyID++
+	m.layersFor, m.layers, m.layerTop = "", nil, 0
 }
 
 // fetchHistory loads the selected image's layers when the selection moves.
 func (m *Model) fetchHistory() tea.Cmd {
 	img, p := m.image(), m.current()
-	if img == nil || p == nil || img.ID == m.layersFor {
+	if img == nil || p == nil {
+		m.clearHistory()
 		return nil
 	}
-	m.layersFor, m.layers, m.layerTop = img.ID, nil, 0
+	if img.ID == m.layersFor {
+		return nil
+	}
+	m.clearHistory()
+	m.layersFor = img.ID
+	requestID := m.historyID
+	ctx, cancel := context.WithCancel(m.profileCtx)
+	m.cancelHistory = cancel
 	profile, id := *p, img.ID
 	return func() tea.Msg {
-		layers, err := m.backend.History(m.ctx, profile, id)
-		return historyMsg{id: id, layers: layers, err: err}
+		defer cancel()
+		layers, err := m.backend.History(ctx, profile, id)
+		return historyMsg{id: requestID, layers: layers, err: err}
 	}
 }
 
 func (m *Model) gotImages(msg imagesMsg) tea.Cmd {
-	m.imagesBusy = false
-	if msg.profile != m.profile {
+	if msg.epoch != m.profileEpoch {
 		return nil
 	}
+	m.imagesBusy = false
 	m.settling = false
 	if msg.err != nil {
-		m.errorText = clean(msg.err.Error())
+		m.imagesError = clean(fmt.Sprintf("list images for %s: %v", m.profile, msg.err))
 		return nil
 	}
+	m.imagesError = ""
 	selected := ""
 	if img := m.image(); img != nil {
 		selected = img.ID

@@ -56,7 +56,7 @@ func (m *Model) actions() []action {
 		{"delete-container", "d", "Delete stopped container…", idle && stopped},
 		{"shell", "e", "Open container shell", idle && selected && c.State == "running"},
 		{"output", "o", "Show operation output", len(m.progress) > 0},
-		{"images", "", "Switch between containers and images", docker},
+		{"images", "", "Switch between containers and images", docker || m.onImages()},
 		{"pull-image", "", "Pull image", idle && img != nil && !img.Dangling()},
 		{"delete-image", "", "Delete image…", idle && img != nil && !m.inUse(*img)},
 		{"copy-image", "", "Copy image name", img != nil},
@@ -214,7 +214,7 @@ func (m *Model) key(msg tea.KeyMsg) tea.Cmd {
 		m.menuQuery = ""
 		return nil
 	case "esc":
-		m.errorText = ""
+		m.errorText, m.refreshError, m.imagesError = "", "", ""
 		m.opFailed = false
 		m.sel = selection{}
 		old := m.selectedKey()

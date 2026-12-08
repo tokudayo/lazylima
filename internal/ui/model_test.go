@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -162,6 +163,113 @@ func TestRefreshAndLogMessagesCannotCrossProfiles(t *testing.T) {
 	m.Update(logData{epoch: 4, data: "correct log\n", err: io.EOF})
 	if len(m.logs) != 1 || !m.logEnded {
 		t.Fatal("current stream not applied")
+	}
+}
+
+type profileSwitchBackend struct {
+	engine.Backend
+	listErr      error
+	containerErr error
+}
+
+func (b *profileSwitchBackend) Profiles(ctx context.Context) ([]engine.Profile, error) {
+	if b.listErr != nil {
+		return nil, b.listErr
+	}
+	return b.Backend.Profiles(ctx)
+}
+
+func (b *profileSwitchBackend) Containers(ctx context.Context, p engine.Profile) ([]engine.Container, error) {
+	if b.containerErr != nil {
+		return nil, b.containerErr
+	}
+	return b.Backend.Containers(ctx, p)
+}
+
+func (b *profileSwitchBackend) Stats(ctx context.Context, _ engine.Profile) ([]engine.Stats, error) {
+	return nil, ctx.Err()
+}
+
+func (b *profileSwitchBackend) Images(ctx context.Context, _ engine.Profile) ([]engine.Image, error) {
+	return nil, ctx.Err()
+}
+
+func (b *profileSwitchBackend) History(ctx context.Context, _ engine.Profile, _ string) ([]engine.Layer, error) {
+	return nil, ctx.Err()
+}
+
+func TestSwitchLoadsKnownProfileWhenDiscoveryTimesOut(t *testing.T) {
+	m := fixture(t)
+	m.switchProfile("sandbox")
+	b := &profileSwitchBackend{Backend: m.backend, listErr: context.DeadlineExceeded}
+	m.backend = b
+
+	cmd := press(m, "]")
+	msg := cmd().(refreshMsg)
+	if msg.err != nil || msg.profile != "default" || len(msg.containers) == 0 {
+		t.Fatalf("known profile failed to load: %+v", msg)
+	}
+	m.Update(msg)
+	m.Update(m.refresh()())
+	if !strings.Contains(m.refreshError, "list Colima profiles") || len(m.containers) == 0 {
+		t.Fatal("profile discovery failure hid the loaded containers or lost its source")
+	}
+
+	b.listErr, b.containerErr = nil, context.DeadlineExceeded
+	m.Update(m.refresh()())
+	if !strings.Contains(m.refreshError, "list containers for default") || len(m.containers) == 0 {
+		t.Fatal("container refresh failure hid the loaded containers or lost its source")
+	}
+	b.containerErr = nil
+	m.errorText = "Unrelated operation error"
+	m.Update(m.refresh()())
+	if m.refreshError != "" || m.errorText != "Unrelated operation error" {
+		t.Fatal("successful refresh did not clear only the refresh error")
+	}
+}
+
+func TestSwitchBackCancelsRequestsAndRejectsOldResults(t *testing.T) {
+	m := fixture(t)
+	m.backend = &profileSwitchBackend{Backend: m.backend}
+	m.tab = "images"
+	m.images = []engine.Image{{ID: "shared", Repository: "redis"}}
+	oldStats, oldImages, oldHistory := m.fetchStats(), m.fetchImages(), m.fetchHistory()
+
+	m.switchProfile("sandbox")
+	m.switchProfile("default")
+	m.images = []engine.Image{{ID: "shared", Repository: "redis"}}
+	if m.fetchStats() == nil || m.fetchImages() == nil || m.fetchHistory() == nil {
+		t.Fatal("a request from the previous visit blocked a new one")
+	}
+
+	stats := oldStats().(statsMsg)
+	images := oldImages().(imagesMsg)
+	history := oldHistory().(historyMsg)
+	for _, err := range []error{stats.err, images.err, history.err} {
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("old request was not canceled: %v", err)
+		}
+	}
+	// A command can return successfully just before cancellation and arrive late.
+	stats.err, stats.stats = nil, []engine.Stats{{ID: "old"}}
+	images.err, images.images = nil, []engine.Image{{ID: "old"}}
+	history.err, history.layers = nil, []engine.Layer{{CreatedBy: "old"}}
+	m.Update(stats)
+	m.Update(images)
+	m.Update(history)
+	if !m.statsBusy || !m.imagesBusy || len(m.stats) != 0 || m.images[0].ID != "shared" || len(m.layers) != 0 {
+		t.Fatal("a late result from the previous visit changed the current view")
+	}
+}
+
+func TestCanReturnToContainersAfterSwitchToStoppedProfile(t *testing.T) {
+	m := fixture(t)
+	m.tab = "images"
+	cmd := press(m, "]")
+	m.Update(cmd())
+	press(m, "tab")
+	if m.profile != "sandbox" || m.onImages() {
+		t.Fatal("could not leave the images tab after switching to a stopped profile")
 	}
 }
 func TestDeleteRequiresStoppedContainerAndDefaultsToCancel(t *testing.T) {

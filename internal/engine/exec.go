@@ -70,8 +70,19 @@ func (b *Exec) forget(names ...string) {
 	}
 }
 
+func (b *Exec) forgetSocket(name, socket string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.sockets[name] == socket {
+		delete(b.sockets, name)
+	}
+}
+
 func New() *Exec { return &Exec{Runner: OSRunner{}} }
 func (b *Exec) output(ctx context.Context, timeout time.Duration, name string, args, env []string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return b.Runner.Output(ctx, name, args, env)
@@ -153,6 +164,9 @@ func (b *Exec) dockerArgs(ctx context.Context, p Profile, args ...string) ([]str
 	if !strings.HasPrefix(status.Socket, "unix:///") || len(status.Socket) <= len("unix:///") {
 		return nil, fmt.Errorf("could not resolve Docker socket for profile %q: missing or invalid Unix socket", p.Name)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	b.remember(p.Name, status.Socket)
 	return append([]string{"--host", status.Socket}, args...), nil
 }
@@ -161,11 +175,44 @@ func (b *Exec) docker(ctx context.Context, p Profile, timeout time.Duration, arg
 	if err != nil {
 		return nil, err
 	}
+	return b.dockerOutput(ctx, p, timeout, argv)
+}
+
+func (b *Exec) dockerOutput(ctx context.Context, p Profile, timeout time.Duration, argv []string) ([]byte, error) {
 	out, err := b.output(ctx, timeout, "docker", argv, DockerEnv(os.Environ()))
-	if err != nil {
-		b.forget(p.Name) // the VM may have moved; look the socket up again next time
+	if ctx.Err() == nil && dockerDisconnected(err) {
+		b.forgetSocket(p.Name, argv[1])
 	}
 	return out, err
+}
+
+func dockerDisconnected(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "cannot connect to the docker daemon") ||
+		strings.Contains(msg, "failed to connect to the docker api") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "dial unix")
+}
+
+// A read can be retried when Colima reports a different socket after a disconnect.
+func (b *Exec) dockerQuery(ctx context.Context, p Profile, timeout time.Duration, args ...string) ([]byte, error) {
+	cached := b.socket(p.Name)
+	argv, err := b.dockerArgs(ctx, p, args...)
+	if err != nil {
+		return nil, err
+	}
+	out, err := b.dockerOutput(ctx, p, timeout, argv)
+	if cached == "" || ctx.Err() != nil || !dockerDisconnected(err) {
+		return out, err
+	}
+	retry, resolveErr := b.dockerArgs(ctx, p, args...)
+	if resolveErr != nil || retry[1] == argv[1] {
+		return out, err
+	}
+	return b.dockerOutput(ctx, p, timeout, retry)
 }
 func decodeLines[T any](data []byte) ([]T, error) {
 	var result []T
@@ -186,7 +233,7 @@ func (b *Exec) Containers(ctx context.Context, p Profile) ([]Container, error) {
 	if !p.Running() {
 		return nil, nil
 	}
-	out, err := b.docker(ctx, p, QueryTimeout, "ps", "--all", "--no-trunc", "--format", "{{json .}}")
+	out, err := b.dockerQuery(ctx, p, QueryTimeout, "ps", "--all", "--no-trunc", "--format", "{{json .}}")
 	if err != nil {
 		return nil, err
 	}
@@ -217,7 +264,7 @@ func (b *Exec) Images(ctx context.Context, p Profile) ([]Image, error) {
 	if !p.Running() || !p.Docker() {
 		return nil, nil
 	}
-	out, err := b.docker(ctx, p, QueryTimeout, "image", "ls", "--format", "{{json .}}")
+	out, err := b.dockerQuery(ctx, p, QueryTimeout, "image", "ls", "--format", "{{json .}}")
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +284,7 @@ func (b *Exec) History(ctx context.Context, p Profile, imageID string) ([]Layer,
 	if strings.HasPrefix(imageID, "-") {
 		return nil, fmt.Errorf("invalid image ID")
 	}
-	out, err := b.docker(ctx, p, QueryTimeout, "image", "history", "--format", "{{json .}}", imageID)
+	out, err := b.dockerQuery(ctx, p, QueryTimeout, "image", "history", "--format", "{{json .}}", imageID)
 	if err != nil {
 		return nil, err
 	}
@@ -247,16 +294,19 @@ func (b *Exec) Stats(ctx context.Context, p Profile) ([]Stats, error) {
 	if !p.Running() || !p.Docker() {
 		return nil, nil
 	}
-	out, err := b.docker(ctx, p, 8*time.Second, "stats", "--no-stream", "--format", "{{json .}}")
+	out, err := b.dockerQuery(ctx, p, 8*time.Second, "stats", "--no-stream", "--format", "{{json .}}")
 	if err != nil {
 		return nil, err
 	}
 	return decodeLines[Stats](out)
 }
 func (b *Exec) Run(ctx context.Context, op Operation, emit func(string)) error {
-	// Profile operations can restart the VM, so drop cached sockets on both sides.
-	b.forget(op.Profile.Name, op.Resources.Name)
-	defer b.forget(op.Profile.Name, op.Resources.Name)
+	switch op.Kind {
+	case "start", "stop-profile", "restart-profile", "create", "configure":
+		// Drop cached sockets on both sides of operations that can restart the VM.
+		b.forget(op.Profile.Name, op.Resources.Name)
+		defer b.forget(op.Profile.Name, op.Resources.Name)
+	}
 	// Long VM operations get a larger deadline than daemon operations.
 	timeout := 2 * time.Minute
 	if op.Kind == "create" || op.Kind == "configure" || op.Kind == "start" || op.Kind == "restart-profile" || op.Kind == "pull-image" {
